@@ -1,0 +1,48 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Day 2 Controlled Area",
+        "status": "controlled"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [36.85, 50.30],
+          [36.90, 50.32],
+          [36.95, 50.31],
+          [37.00, 50.29],
+          [37.02, 50.27],
+          [37.00, 50.24],
+          [36.96, 50.23],
+          [36.92, 50.24],
+          [36.88, 50.25],
+          [36.85, 50.27],
+          [36.85, 50.30]
+        ]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Day 2 Contested Area",
+        "status": "contested"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [37.02, 50.27],
+          [37.06, 50.28],
+          [37.09, 50.26],
+          [37.08, 50.23],
+          [37.05, 50.22],
+          [37.01, 50.23],
+          [37.00, 50.24],
+          [37.02, 50.27]
+        ]]
+      }
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "project_title": "Frontline Update — Sample",
+  "resolution": "1920x1080",
+  "frame_rate": 30,
+  "seconds_per_day": 1.5,
+  "map_center": [50.27, 36.95],
+  "zoom_level": 11,
+  "layers": [
+    {
+      "layer_id": "controlled_area",
+      "fill_color": "#9B2C2C",
+      "opacity": 0.6,
+      "stroke_color": "#E53E3E",
+      "stroke_width": 2
+    },
+    {
+      "layer_id": "contested_area",
+      "fill_color": "#DD6B20",
+      "opacity": 0.5,
+      "stroke_color": "#F6AD55",
+      "stroke_width": 1.5
+    }
+  ],
+  "timeline": [
+    {
+      "date": "2026-05-01",
+      "date_display": "1 MAY",
+      "time_display": "24:00:00",
+      "geojson_url": "sample/day1.geojson"
+    },
+    {
+      "date": "2026-05-02",
+      "date_display": "2 MAY",
+      "time_display": "24:00:00",
+      "geojson_url": "sample/day2.geojson"
+    },
+    {
+      "date": "2026-05-03",
+      "date_display": "3 MAY",
+      "time_display": "24:00:00",
+      "geojson_url": "sample/day3.geojson"
+    }
+  ]
+}

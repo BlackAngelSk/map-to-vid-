@@ -1,0 +1,239 @@
+// ──────────────────────────────────────────────
+// Web UI Server
+// Express backend for the map-to-vid web interface.
+// ──────────────────────────────────────────────
+
+import express from 'express';
+import { resolve, join, dirname, basename } from 'path';
+import { fileURLToPath } from 'url';
+import {
+  existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync,
+  unlinkSync, statSync,
+} from 'fs';
+import { spawn, ChildProcess } from 'child_process';
+import type { Request, Response } from 'express';
+import { ProjectConfig, parseResolution, totalFrames } from './config.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+const app = express();
+const PORT = parseInt(process.env.PORT || '3000', 10);
+
+const ROOT = resolve(__dirname, '..');
+const PUBLIC_DIR = join(ROOT, 'public');
+const UPLOADS_DIR = join(ROOT, 'uploads');
+const OUTPUT_DIR = join(ROOT, 'output');
+const PROJECTS_DIR = join(ROOT, 'projects');
+
+[UPLOADS_DIR, OUTPUT_DIR, PROJECTS_DIR].forEach((d) => {
+  if (!existsSync(d)) mkdirSync(d, { recursive: true });
+});
+
+app.use(express.json({ limit: '50mb' }));
+app.use(express.static(PUBLIC_DIR));
+app.use('/output', express.static(OUTPUT_DIR));
+app.use('/uploads', express.static(UPLOADS_DIR));
+
+// ── Render state ──────────────────────────────
+interface RenderJob {
+  id: string;
+  status: 'idle' | 'rendering' | 'done' | 'error';
+  progress: number;
+  totalFrames: number;
+  currentFrame: number;
+  startTime: number;
+  outputPath: string;
+  outputFilename: string;
+  error?: string;
+  process?: ChildProcess;
+}
+
+let currentJob: RenderJob = {
+  id: '', status: 'idle', progress: 0, totalFrames: 0,
+  currentFrame: 0, startTime: 0, outputPath: '', outputFilename: '',
+};
+
+// ── Projects API ──────────────────────────────
+app.get('/api/projects', (_req, res) => {
+  try {
+    const files = readdirSync(PROJECTS_DIR).filter((f) => f.endsWith('.json') && !f.startsWith('_'));
+    const projects = files.map((f) => ({
+      id: f.replace('.json', ''),
+      title: JSON.parse(readFileSync(join(PROJECTS_DIR, f), 'utf-8')).project_title || f,
+    }));
+    res.json(projects);
+  } catch { res.json([]); }
+});
+
+app.get('/api/projects/:id', (req, res) => {
+  const fp = join(PROJECTS_DIR, `${req.params.id}.json`);
+  if (!existsSync(fp)) return res.status(404).json({ error: 'Not found' });
+  res.json(JSON.parse(readFileSync(fp, 'utf-8')));
+});
+
+app.post('/api/projects/:id', (req, res) => {
+  writeFileSync(join(PROJECTS_DIR, `${req.params.id}.json`), JSON.stringify(req.body, null, 2));
+  res.json({ ok: true });
+});
+
+app.delete('/api/projects/:id', (req, res) => {
+  const fp = join(PROJECTS_DIR, `${req.params.id}.json`);
+  if (existsSync(fp)) unlinkSync(fp);
+  res.json({ ok: true });
+});
+
+// ── Upload GeoJSON ────────────────────────────
+app.post('/api/upload', (req, res) => {
+  if (!req.body?.filename || !req.body?.content) {
+    return res.status(400).json({ error: 'Missing filename or content' });
+  }
+  const safeName = req.body.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+  writeFileSync(join(UPLOADS_DIR, safeName), req.body.content);
+  res.json({ ok: true, path: `uploads/${safeName}`, filename: safeName });
+});
+
+app.get('/api/uploads', (_req, res) => {
+  try {
+    res.json(readdirSync(UPLOADS_DIR).filter((f) => f.endsWith('.geojson')));
+  } catch { res.json([]); }
+});
+
+app.delete('/api/uploads/:filename', (req, res) => {
+  const fp = join(UPLOADS_DIR, req.params.filename);
+  if (existsSync(fp)) unlinkSync(fp);
+  res.json({ ok: true });
+});
+
+// ── Videos ────────────────────────────────────
+app.get('/api/videos', (_req, res) => {
+  try {
+    const files = readdirSync(OUTPUT_DIR).filter((f) => f.endsWith('.mp4'));
+    res.json(files.map((f) => ({
+      name: f, url: `/output/${f}`, size: statSync(join(OUTPUT_DIR, f)).size,
+    })));
+  } catch { res.json([]); }
+});
+
+app.delete('/api/videos/:filename', (req, res) => {
+  const fp = join(OUTPUT_DIR, req.params.filename);
+  if (existsSync(fp)) unlinkSync(fp);
+  res.json({ ok: true });
+});
+
+// ── Render API ────────────────────────────────
+app.post('/api/render', (req, res) => {
+  if (currentJob.status === 'rendering') {
+    return res.status(409).json({ error: 'A render is already in progress' });
+  }
+
+  const config: ProjectConfig = req.body;
+  if (!config?.timeline || config.timeline.length < 2) {
+    return res.status(400).json({ error: 'Need at least 2 timeline entries' });
+  }
+
+  // Resolve geojson paths — support both geojson_url and inline polygons
+  for (const entry of config.timeline) {
+    if ((entry as any).polygons_inline) {
+      // Write inline polygons to a temp file
+      const tmpName = `_inline_${Date.now()}_${Math.random().toString(36).slice(2,6)}.geojson`;
+      const tmpPath = join(UPLOADS_DIR, tmpName);
+      writeFileSync(tmpPath, JSON.stringify((entry as any).polygons_inline));
+      entry.geojson_url = tmpPath;
+    } else if (entry.geojson_url && !entry.geojson_url.startsWith('/')) {
+      const candidates = [
+        join(ROOT, entry.geojson_url),
+        join(UPLOADS_DIR, basename(entry.geojson_url)),
+      ];
+      for (const c of candidates) {
+        if (existsSync(c)) { entry.geojson_url = c; break; }
+      }
+    }
+  }
+
+  const safeName = (config.project_title || 'output')
+    .replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, '_').toLowerCase();
+  const ts = Date.now();
+  const outputFilename = `${safeName}_${ts}.mp4`;
+  const outputPath = join(OUTPUT_DIR, outputFilename);
+  const configPath = join(PROJECTS_DIR, '_last_render.json');
+
+  writeFileSync(configPath, JSON.stringify(config, null, 2));
+
+  const { width, height } = parseResolution(config.resolution);
+  const totalFrameCount = totalFrames(config);
+
+  currentJob = {
+    id: `render_${ts}`, status: 'rendering', progress: 0,
+    totalFrames: totalFrameCount, currentFrame: 0, startTime: Date.now(),
+    outputPath, outputFilename,
+  };
+
+  const child = spawn('npx', ['tsx', 'src/index.ts', configPath, outputPath], {
+    cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  currentJob.process = child;
+
+  let buf = '';
+  child.stdout?.on('data', (chunk: Buffer) => {
+    buf += chunk.toString();
+    const m = buf.match(/Frame (\d+)\/(\d+)/);
+    if (m) {
+      currentJob.currentFrame = parseInt(m[1], 10);
+      currentJob.totalFrames = parseInt(m[2], 10);
+      currentJob.progress = currentJob.currentFrame / currentJob.totalFrames;
+    }
+    if (buf.length > 4096) buf = buf.slice(-2048);
+  });
+
+  child.on('close', (code) => {
+    currentJob.status = code === 0 ? 'done' : 'error';
+    if (code !== 0) currentJob.error = `Exit code ${code}`;
+    currentJob.progress = code === 0 ? 1 : currentJob.progress;
+    currentJob.process = undefined;
+  });
+
+  child.on('error', (err) => {
+    currentJob.status = 'error';
+    currentJob.error = err.message;
+    currentJob.process = undefined;
+  });
+
+  res.json({ ok: true, jobId: currentJob.id, totalFrames: currentJob.totalFrames });
+});
+
+app.get('/api/render/progress', (_req, res) => {
+  const elapsed = currentJob.status === 'rendering' ? (Date.now() - currentJob.startTime) / 1000 : 0;
+  const fps = currentJob.currentFrame > 0 && elapsed > 0 ? currentJob.currentFrame / elapsed : 0;
+  const remaining = fps > 0 ? (currentJob.totalFrames - currentJob.currentFrame) / fps : 0;
+
+  res.json({
+    status: currentJob.status,
+    progress: currentJob.progress,
+    currentFrame: currentJob.currentFrame,
+    totalFrames: currentJob.totalFrames,
+    elapsed: Math.round(elapsed),
+    remaining: Math.round(remaining),
+    fps: Math.round(fps * 10) / 10,
+    outputFilename: currentJob.status === 'done' ? currentJob.outputFilename : null,
+    outputUrl: currentJob.status === 'done' ? `/output/${currentJob.outputFilename}` : null,
+    error: currentJob.error,
+  });
+});
+
+app.post('/api/render/cancel', (_req, res) => {
+  if (currentJob.process) {
+    currentJob.process.kill('SIGTERM');
+    currentJob.status = 'idle';
+    currentJob.process = undefined;
+  }
+  res.json({ ok: true });
+});
+
+// ── Start ─────────────────────────────────────
+app.listen(PORT, () => {
+  console.log(`\n🌐 Map-to-Video UI running at http://localhost:${PORT}\n`);
+});
+
+
+

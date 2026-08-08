@@ -1,0 +1,8 @@
+node_modules/
+dist/
+output/
+uploads/
+projects/
+.tile-cache/
+.DS_Store
+*.log

@@ -1,0 +1,183 @@
+// ──────────────────────────────────────────────
+// Master Frame Renderer
+// Composites base map + GeoJSON overlays + HUD
+// into individual frames, writes raw pixels to pipe.
+// ──────────────────────────────────────────────
+
+import { createCanvas } from 'canvas';
+import type { Canvas, CanvasRenderingContext2D } from 'canvas';
+import { renderBaseMap, createFallbackMap } from './tile-fetcher.js';
+import { renderGeoJsonLayer, buildStyleMap } from './geojson-renderer.js';
+import { drawOverlay } from './overlay.js';
+import {
+  interpolatePolygons,
+  parseGeoJsonFeatures,
+  matchFeatures,
+  type InterpolatedFeature,
+} from './interpolator.js';
+import { interpolateOverlayText, loadGeoJson } from './utils.js';
+import { createEncoder, writeFrame, closeEncoder } from './encoder.js';
+import type { ProjectConfig } from './config.js';
+import { parseResolution, totalFrames } from './config.js';
+
+/**
+ * Main render pipeline:
+ * 1. Fetch & render base map tiles (once)
+ * 2. Pre-compute feature matching per transition
+ * 3. For each frame: interpolate GeoJSON → render → pipe raw pixels to FFmpeg
+ */
+export async function renderVideo(
+  config: ProjectConfig,
+  outputPath: string,
+  onProgress?: (frame: number, total: number) => void,
+): Promise<void> {
+  const { width, height } = parseResolution(config.resolution);
+  const totalFrameCount = totalFrames(config);
+  const framesPerTransition = Math.ceil(totalFrameCount / (config.timeline.length - 1));
+
+  console.log(`\n🎬 Rendering "${config.project_title}"`);
+  console.log(`   Resolution: ${width}×${height}`);
+  console.log(`   Frame rate: ${config.frame_rate} fps`);
+  console.log(`   Timeline: ${config.timeline.length} days (${config.timeline.length - 1} transitions)`);
+  console.log(`   Total frames: ${totalFrameCount}`);
+  console.log(`   Output: ${outputPath}\n`);
+
+  // ── Step 1: Fetch base map tiles ──
+  console.log('🗺️  Fetching base map tiles...');
+  let baseMapCanvas: Canvas;
+  try {
+    baseMapCanvas = await renderBaseMap(
+      config.map_center[0], config.map_center[1],
+      config.zoom_level, width, height,
+    );
+    console.log('   ✅ Base map rendered');
+  } catch (err) {
+    console.warn('   ⚠️  Tile fetch failed, using fallback:', (err as Error).message);
+    baseMapCanvas = createFallbackMap(
+      config.map_center[0], config.map_center[1],
+      config.zoom_level, width, height,
+    );
+  }
+
+  // ── Step 2: Load all GeoJSON data (with file caching) ──
+  console.log('📂 Loading GeoJSON data...');
+  const layerStyleMap = buildStyleMap(config.layers);
+  const allFeatures: Array<Map<string, InterpolatedFeature[]>> = [];
+  const geojsonCache = new Map<string, any>();
+
+  for (const entry of config.timeline) {
+    const layerFeatures = new Map<string, InterpolatedFeature[]>();
+    for (const layer of config.layers) {
+      try {
+        let geojson = geojsonCache.get(entry.geojson_url);
+        if (!geojson) {
+          geojson = loadGeoJson(entry.geojson_url);
+          geojsonCache.set(entry.geojson_url, geojson);
+        }
+        layerFeatures.set(layer.layer_id, parseGeoJsonFeatures(geojson, layer.layer_id, layer.opacity));
+      } catch (err) {
+        console.warn(`   ⚠️  ${entry.geojson_url} [${layer.layer_id}]: ${(err as Error).message}`);
+        layerFeatures.set(layer.layer_id, []);
+      }
+    }
+    allFeatures.push(layerFeatures);
+  }
+  console.log('   ✅ GeoJSON loaded');
+
+  // ── Step 3: Pre-compute feature matching per transition ──
+  // Feature matching depends only on the transition, not the frame index.
+  // Compute once and reuse for all frames within each transition.
+  const matchedPairsPerTransition: Array<Map<string, Array<{ a: InterpolatedFeature | null; b: InterpolatedFeature | null }>>> = [];
+  for (let tIdx = 0; tIdx < config.timeline.length - 1; tIdx++) {
+    const layerPairs = new Map<string, Array<{ a: InterpolatedFeature | null; b: InterpolatedFeature | null }>>();
+    for (const layer of config.layers) {
+      const featuresA = allFeatures[tIdx].get(layer.layer_id) || [];
+      const featuresB = allFeatures[tIdx + 1].get(layer.layer_id) || [];
+      layerPairs.set(layer.layer_id, matchFeatures(featuresA, featuresB));
+    }
+    matchedPairsPerTransition.push(layerPairs);
+  }
+
+  // ── Step 4: Initialize FFmpeg encoder ──
+  console.log('🎥 Starting video encoder...');
+  const encoder = createEncoder({ width, height, frameRate: config.frame_rate, outputPath });
+
+  // ── Step 5: Render each frame ──
+  console.log('🖼️  Rendering frames...\n');
+  const startTime = Date.now();
+
+  // Reuse a single canvas across all frames to avoid allocation/GC overhead
+  const frameCanvas = createCanvas(width, height);
+  const ctx = frameCanvas.getContext('2d');
+
+  for (let frameIdx = 0; frameIdx < totalFrameCount; frameIdx++) {
+    const transitionIdx = Math.min(
+      Math.floor(frameIdx / framesPerTransition),
+      config.timeline.length - 2,
+    );
+    const frameInTransition = frameIdx - transitionIdx * framesPerTransition;
+    const t = frameInTransition / framesPerTransition;
+
+    const timelineA = config.timeline[transitionIdx];
+    const timelineB = config.timeline[transitionIdx + 1];
+
+    // Copy base map onto the reused canvas
+    ctx.drawImage(baseMapCanvas, 0, 0);
+
+    // Interpolate & draw GeoJSON for each layer (using pre-computed matches)
+    for (const layer of config.layers) {
+      const pairs = matchedPairsPerTransition[transitionIdx].get(layer.layer_id) || [];
+
+      const interpolatedFeatures: InterpolatedFeature[] = [];
+      for (const pair of pairs) {
+        if (pair.a && pair.b) {
+          interpolatedFeatures.push(interpolatePolygons(pair.a, pair.b, t));
+        } else if (pair.a) {
+          interpolatedFeatures.push(pair.a);
+        } else if (pair.b) {
+          interpolatedFeatures.push(pair.b);
+        }
+      }
+
+      renderGeoJsonLayer(ctx, interpolatedFeatures, layerStyleMap,
+        config.map_center[0], config.map_center[1], config.zoom_level, width, height);
+    }
+
+    // Draw date/time overlay
+    const overlayText = interpolateOverlayText(
+      timelineA.date_display, timelineB.date_display,
+      timelineA.time_display, timelineB.time_display, t,
+    );
+    drawOverlay(ctx, {
+      dateDisplay: overlayText.dateDisplay,
+      timeDisplay: overlayText.timeDisplay,
+      titleDisplay: config.project_title,
+    }, width, height);
+
+    // Write raw frame pixels to encoder (avoids expensive PNG encode/decode)
+    const rawBuffer = frameCanvas.toBuffer('raw');
+    await writeFrame(encoder.stdin, rawBuffer);
+
+    // Progress
+    if (onProgress) {
+      onProgress(frameIdx + 1, totalFrameCount);
+    } else if ((frameIdx + 1) % 10 === 0 || frameIdx === totalFrameCount - 1) {
+      const elapsed = (Date.now() - startTime) / 1000;
+      const fps = (frameIdx + 1) / elapsed;
+      const remaining = (totalFrameCount - frameIdx - 1) / fps;
+      console.log(`   Frame ${frameIdx + 1}/${totalFrameCount} ` +
+        `(${(((frameIdx + 1) / totalFrameCount) * 100).toFixed(1)}%) ` +
+        `— ${elapsed.toFixed(1)}s elapsed, ~${remaining.toFixed(1)}s remaining`);
+    }
+  }
+
+  // ── Step 6: Finalize encoding ──
+  console.log('\n🔒 Finalizing video encoding...');
+  closeEncoder(encoder.stdin);
+  await encoder.promise;
+
+  const totalTime = (Date.now() - startTime) / 1000;
+  console.log(`\n✅ Video saved to: ${outputPath}`);
+  console.log(`   Total render time: ${totalTime.toFixed(1)}s`);
+  console.log(`   Average FPS: ${(totalFrameCount / totalTime).toFixed(2)}\n`);
+}
