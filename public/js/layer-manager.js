@@ -87,7 +87,7 @@ window.Layers = {
     </div></div>
     <div class="panel-section"><div class="panel-header" onclick="App.toggleSection(this)"><h3>📦 Data</h3><span class="toggle">▼</span></div>
     <div class="panel-body">
-      <button class="secondary" style="width:100%;justify-content:center;margin-bottom:6px" onclick="Data.uploadFile()">⬆ Upload GeoJSON</button>
+      <button class="secondary" style="width:100%;justify-content:center;margin-bottom:6px" onclick="Data.uploadFile()">⬆ Upload GeoJSON / KML</button>
       <button class="secondary" style="width:100%;justify-content:center" onclick="App.exportGeoJSON()">⬇ Export Keyframe</button>
     </div></div>`;
   },

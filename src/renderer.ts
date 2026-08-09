@@ -20,6 +20,9 @@ import { createEncoder, writeFrame, closeEncoder, checkFFmpegAvailable } from '.
 import { ProjectionContext } from './projection.js';
 import type { ProjectConfig } from './config.js';
 import { parseResolution, totalFrames } from './config.js';
+import { moduleLogger, serializeError } from './logger.js';
+
+const log = moduleLogger('renderer');
 
 /**
  * Main render pipeline:
@@ -38,24 +41,27 @@ export async function renderVideo(
   const totalFrameCount = totalFrames(config);
   const framesPerTransition = Math.ceil(totalFrameCount / (config.timeline.length - 1));
 
-  console.log(`\n🎬 Rendering "${config.project_title}"`);
-  console.log(`   Resolution: ${width}×${height}`);
-  console.log(`   Frame rate: ${config.frame_rate} fps`);
-  console.log(`   Timeline: ${config.timeline.length} days (${config.timeline.length - 1} transitions)`);
-  console.log(`   Total frames: ${totalFrameCount}`);
-  console.log(`   Output: ${outputPath}\n`);
+  log.info({
+    title: config.project_title,
+    resolution: `${width}x${height}`,
+    fps: config.frame_rate,
+    timeline_entries: config.timeline.length,
+    transitions: config.timeline.length - 1,
+    total_frames: totalFrameCount,
+    output: outputPath,
+  }, 'Starting render');
 
   // ── Step 1: Fetch base map tiles ──
-  console.log('🗺️  Fetching base map tiles...');
+  log.info('Fetching base map tiles...');
   let baseMapCanvas: Canvas;
   try {
     baseMapCanvas = await renderBaseMap(
       config.map_center[0], config.map_center[1],
       config.zoom_level, width, height,
     );
-    console.log('   ✅ Base map rendered');
+    log.info('Base map rendered');
   } catch (err) {
-    console.warn('   ⚠️  Tile fetch failed, using fallback:', (err as Error).message);
+    log.warn(serializeError(err), 'Tile fetch failed, using fallback map');
     baseMapCanvas = createFallbackMap(
       config.map_center[0], config.map_center[1],
       config.zoom_level, width, height,
@@ -63,7 +69,7 @@ export async function renderVideo(
   }
 
   // ── Step 2: Load all GeoJSON data (with file caching) ──
-  console.log('📂 Loading GeoJSON data...');
+  log.info('Loading GeoJSON data...');
   const layerStyleMap = buildStyleMap(config.layers);
   const allFeatures: Array<Map<string, InterpolatedFeature[]>> = [];
   const geojsonCache = new Map<string, any>();
@@ -79,7 +85,7 @@ export async function renderVideo(
         }
         layerFeatures.set(layer.layer_id, parseGeoJsonFeatures(geojson, layer.layer_id, layer.opacity));
       } catch (err) {
-        console.warn(`   ⚠️  ${entry.geojson_url} [${layer.layer_id}]: ${(err as Error).message}`);
+        log.warn({ file: entry.geojson_url, layer: layer.layer_id, error: (err as Error).message }, 'Failed to load GeoJSON');
         layerFeatures.set(layer.layer_id, []);
       }
     }
@@ -109,7 +115,7 @@ export async function renderVideo(
       'Install: https://ffmpeg.org/download.html',
     );
   }
-  console.log(`   FFmpeg ${ffmpegVersion} detected`);
+  log.info({ version: ffmpegVersion }, 'FFmpeg detected');
 
   // ── Step 5: Initialize FFmpeg encoder ──
   console.log('🎥 Starting video encoder...');
@@ -122,7 +128,7 @@ export async function renderVideo(
   );
 
   // ── Step 7: Render each frame ──
-  console.log('🖼️  Rendering frames...\n');
+  log.info('Rendering frames...');
   const startTime = Date.now();
 
   // Reuse a single canvas across all frames to avoid allocation/GC overhead
@@ -187,19 +193,27 @@ export async function renderVideo(
       const elapsed = (Date.now() - startTime) / 1000;
       const fps = (frameIdx + 1) / elapsed;
       const remaining = (totalFrameCount - frameIdx - 1) / fps;
-      console.log(`   Frame ${frameIdx + 1}/${totalFrameCount} ` +
-        `(${(((frameIdx + 1) / totalFrameCount) * 100).toFixed(1)}%) ` +
-        `— ${elapsed.toFixed(1)}s elapsed, ~${remaining.toFixed(1)}s remaining`);
+      log.info({
+        frame: frameIdx + 1,
+        total: totalFrameCount,
+        percent: ((frameIdx + 1) / totalFrameCount * 100).toFixed(1),
+        elapsed_s: elapsed.toFixed(1),
+        remaining_s: remaining.toFixed(1),
+        fps: fps.toFixed(2),
+      }, 'Render progress');
     }
   }
 
   // ── Step 8: Finalize encoding ──
-  console.log('\n🔒 Finalizing video encoding...');
+  log.info('Finalizing video encoding...');
   closeEncoder(encoder.stdin);
   await encoder.promise;
 
   const totalTime = (Date.now() - startTime) / 1000;
-  console.log(`\n✅ Video saved to: ${outputPath}`);
-  console.log(`   Total render time: ${totalTime.toFixed(1)}s`);
-  console.log(`   Average FPS: ${(totalFrameCount / totalTime).toFixed(2)}\n`);
+  log.info({
+    output: outputPath,
+    total_time_s: totalTime.toFixed(1),
+    avg_fps: (totalFrameCount / totalTime).toFixed(2),
+    total_frames: totalFrameCount,
+  }, 'Video saved successfully');
 }

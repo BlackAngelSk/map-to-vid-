@@ -85,6 +85,21 @@ window.DrawingTools = {
 
   cancelDraw() { this.isDrawing = false; this.currentPoints = []; this.freehandPoints = []; this.isFreehanding = false; MapManager.updateDrawingSource(null); },
 
+  /** Handle mouseup on the map element — finish freehand drawing if active. */
+  handleMapMouseUp(e) {
+    if (State.activeTool === 'freehand' && this.isFreehanding) {
+      this.finishFreehand();
+    }
+    if (State.activeTool === 'brush') {
+      // Brush painting is handled via mousemove, nothing to do on mouseup
+    }
+  },
+
+  /** Handle mousedown on the map — used for select tool highlighting. */
+  handleMapMouseDown(e) {
+    // Reserved for future drag-to-select / move functionality
+  },
+
   startFreehand(ll) { this.freehandPoints = [[ll.lng, ll.lat]]; this.isFreehanding = true; },
 
   updateFreehandPreview() {

@@ -5,6 +5,9 @@
 
 import { spawn, execSync, ChildProcess } from 'child_process';
 import type { Writable } from 'stream';
+import { moduleLogger } from './logger.js';
+
+const log = moduleLogger('encoder');
 
 export interface EncoderOptions {
   width: number;
@@ -79,6 +82,8 @@ export function createEncoder(opts: EncoderOptions): {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
+  log.info({ codec, crf, pixelFormat, width, height, frameRate, outputPath }, 'FFmpeg encoder started');
+
   let stderrData = '';
   if (proc.stderr) {
     proc.stderr.on('data', (chunk: Buffer) => {
@@ -93,12 +98,16 @@ export function createEncoder(opts: EncoderOptions): {
   const promise = new Promise<void>((resolve, reject) => {
     proc.on('close', (code) => {
       if (code === 0) {
+        log.info({ outputPath }, 'FFmpeg encoding completed');
         resolve();
       } else {
+        const errorDetails = parseFFmpegError(stderrData);
+        log.error({ exitCode: code, errors: errorDetails }, 'FFmpeg encoding failed');
         reject(
           new Error(
             `FFmpeg exited with code ${code}\n` +
             `Command: ffmpeg ${args.join(' ')}\n` +
+            (errorDetails ? `Errors found:\n${errorDetails}\n` : '') +
             `Last output:\n${stderrData.slice(-3000)}`,
           ),
         );
@@ -106,6 +115,7 @@ export function createEncoder(opts: EncoderOptions): {
     });
 
     proc.on('error', (err) => {
+      log.error({ error: err.message }, 'FFmpeg spawn error — is FFmpeg installed?');
       reject(
         new Error(
           `FFmpeg spawn error: ${err.message}\n` +
@@ -135,4 +145,30 @@ export function writeFrame(stdin: Writable, frameBuffer: Buffer): Promise<void> 
 /** Close the encoder's stdin to signal end of frames. */
 export function closeEncoder(stdin: Writable): void {
   stdin.end();
+}
+
+/**
+ * Parse FFmpeg stderr for actionable error messages.
+ * Returns the most relevant error lines, or empty string if none found.
+ */
+export function parseFFmpegError(stderr: string): string {
+  if (!stderr) return '';
+  const lines = stderr.split('\n');
+  const errorPatterns = [
+    /error/i,
+    /invalid/i,
+    /no such file/i,
+    /permission denied/i,
+    /codec.*not found/i,
+    /encoder.*not found/i,
+    /output file is empty/i,
+    /missing.*stream/i,
+    /bad.*header/i,
+    /corrupt/i,
+  ];
+  const errorLines = lines.filter((line) =>
+    errorPatterns.some((pattern) => pattern.test(line)),
+  );
+  // Return unique error lines, capped at 10
+  return [...new Set(errorLines.map((l) => l.trim()))].slice(0, 10).join('\n');
 }

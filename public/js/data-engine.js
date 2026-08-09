@@ -74,12 +74,78 @@ window.Data = {
   uploadFile() { document.getElementById('geojsonFileInput').click(); },
   async handleFileUpload(event) {
     const file = event.target.files[0]; if (!file) return;
-    try { const geojson = JSON.parse(await file.text()); const kf = Utils.getCurrentKeyframe();
-      if (kf && geojson.features) { geojson.features.forEach(f => { if(!f.properties) f.properties={}; f.properties.layer_id = State.activeLayerId; f.properties.id = f.properties.id||Utils.uid(); kf.polygons.features.push(f); });
-        Utils.toast(`Imported ${geojson.features.length} features`,'success'); if(window.MapManager) MapManager.updateSources(); }
-    } catch(e) { Utils.toast('Invalid GeoJSON: '+e.message,'error'); }
+    try {
+      const text = await file.text();
+      const isKml = file.name.toLowerCase().endsWith('.kml');
+      const geojson = isKml ? this.parseKmlBrowser(text) : JSON.parse(text);
+      const kf = Utils.getCurrentKeyframe();
+      if (kf && geojson.features && geojson.features.length > 0) {
+        geojson.features.forEach(f => {
+          if(!f.properties) f.properties={};
+          f.properties.layer_id = State.activeLayerId;
+          f.properties.id = f.properties.id||Utils.uid();
+          kf.polygons.features.push(f);
+        });
+        Utils.toast(`Imported ${geojson.features.length} features from ${isKml ? 'KML' : 'GeoJSON'}`,'success');
+        if(window.MapManager) MapManager.updateSources();
+      } else {
+        Utils.toast('No polygon features found in file','error');
+      }
+    } catch(e) { Utils.toast('Import failed: '+e.message,'error'); }
     event.target.value = '';
   },
+
+  /** Parse KML in-browser using native DOMParser. */
+  parseKmlBrowser(kmlText) {
+    const doc = new DOMParser().parseFromString(kmlText, 'application/xml');
+    const features = [];
+    for (const pm of doc.querySelectorAll('Placemark')) {
+      const name = (pm.querySelector('name')?.textContent || '').trim();
+      const style = this._extractKmlStyleEl(pm);
+      const allPolygons = [...pm.querySelectorAll('Polygon')];
+      const mg = pm.querySelector('MultiGeometry');
+      if (mg) allPolygons.push(...mg.querySelectorAll('Polygon'));
+      for (const poly of allPolygons) {
+        const geom = this._extractKmlPolygonEl(poly);
+        if (geom) features.push({ type:'Feature', properties:{ name, ...style }, geometry: geom });
+      }
+    }
+    return { type:'FeatureCollection', features };
+  },
+  _extractKmlStyleEl(pm) {
+    const r = {};
+    const s = pm.querySelector('Style'); if (!s) return r;
+    const ps = s.querySelector('PolyStyle');
+    if (ps) { const c = ps.querySelector('color'); if (c) { const p = this._kmlColor(c.textContent.trim()); if(p) { r.fill_color=p.color; r.fill_opacity=p.opacity; } } }
+    const ls = s.querySelector('LineStyle');
+    if (ls) { const c = ls.querySelector('color'); if (c) { const p = this._kmlColor(c.textContent.trim()); if(p) r.stroke_color=p.color; }
+      const w = ls.querySelector('width'); if (w) { const v=parseFloat(w.textContent); if(!isNaN(v)&&v>0) r.stroke_width=v; } }
+    return r;
+  },
+  _extractKmlPolygonEl(poly) {
+    const rings = [];
+    const outer = poly.querySelector('outerBoundaryIs coordinates');
+    if (outer) { const ring = this._parseKmlCoords(outer.textContent); if(ring.length>=4) rings.push(ring); }
+    for (const inner of poly.querySelectorAll('innerBoundaryIs coordinates')) { const ring = this._parseKmlCoords(inner.textContent); if(ring.length>=4) rings.push(ring); }
+    if (rings.length===0) return null;
+    return { type:'Polygon', coordinates: rings };
+  },
+  _parseKmlCoords(raw) {
+    const coords = [];
+    for (const pair of raw.trim().replace(/\s+/g,' ').split(' ')) {
+      const p = pair.split(',');
+      if (p.length>=2) { const lng=parseFloat(p[0]),lat=parseFloat(p[1]); if(!isNaN(lng)&&!isNaN(lat)) coords.push([lng,lat]); }
+    }
+    if (coords.length>=3) { const f=coords[0],l=coords[coords.length-1]; if(f[0]!==l[0]||f[1]!==l[1]) coords.push([f[0],f[1]]); }
+    return coords;
+  },
+  _kmlColor(kc) {
+    if (!kc || kc.length<8) return null;
+    const a=parseInt(kc.substring(0,2),16),b=parseInt(kc.substring(2,4),16),g=parseInt(kc.substring(4,6),16),r=parseInt(kc.substring(6,8),16);
+    if(isNaN(r)||isNaN(g)||isNaN(b)||isNaN(a)) return null;
+    return { color:'#'+[r,g,b].map(c=>c.toString(16).padStart(2,'0')).join(''), opacity:Math.round((a/255)*100)/100 };
+  },
+
   addFeatureToKeyframe(feature) {
     const kf = Utils.getCurrentKeyframe(); if(!kf) return;
     if(!feature.properties) feature.properties={};

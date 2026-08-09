@@ -7,6 +7,9 @@ import { resolve, dirname } from 'path';
 import { existsSync, mkdirSync } from 'fs';
 import { loadConfig } from './config.js';
 import { renderVideo } from './renderer.js';
+import { moduleLogger, serializeError } from './logger.js';
+
+const log = moduleLogger('cli');
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -30,6 +33,7 @@ Config format: See sample/config.json for the full schema.
 
   const configPath = resolve(args[0]);
   if (!existsSync(configPath)) {
+    log.error({ path: configPath }, 'Config file not found');
     console.error(`❌ Config file not found: ${configPath}`);
     process.exit(1);
   }
@@ -48,7 +52,7 @@ Config format: See sample/config.json for the full schema.
   try {
     await renderVideo(config, outputPath);
   } catch (err) {
-    console.error('❌ Render failed:', err);
+    log.error(serializeError(err), 'Render failed');
     process.exit(1);
   }
 }

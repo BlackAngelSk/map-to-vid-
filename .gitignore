@@ -4,5 +4,6 @@ output/
 uploads/
 projects/
 .tile-cache/
+.env
 .DS_Store
 *.log

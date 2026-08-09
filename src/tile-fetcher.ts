@@ -8,6 +8,9 @@ import { ProjectionContext, TILE_SIZE } from './projection.js';
 import { readFile, writeFile, mkdir } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join } from 'path';
+import { moduleLogger, serializeError } from './logger.js';
+
+const log = moduleLogger('tiles');
 
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 const USER_AGENT = 'MapToVid/1.0 (timelapse-renderer)';
@@ -62,6 +65,7 @@ async function fetchTile(coord: TileCoord): Promise<Buffer> {
 
       if (response.status === 429 || response.status >= 500) {
         // Rate limited or server error — retry with backoff
+        log.warn({ tile: `${coord.z}/${coord.x}/${coord.y}`, status: response.status, attempt: attempt + 1 }, 'Tile fetch rate limited, retrying');
         await sleep(RETRY_DELAY_MS * Math.pow(2, attempt));
         continue;
       }
@@ -76,11 +80,13 @@ async function fetchTile(coord: TileCoord): Promise<Buffer> {
     } catch (err) {
       lastError = err as Error;
       if (attempt < MAX_RETRIES - 1) {
+        log.debug({ tile: `${coord.z}/${coord.x}/${coord.y}`, attempt: attempt + 1, error: (err as Error).message }, 'Tile fetch retry');
         await sleep(RETRY_DELAY_MS * Math.pow(2, attempt));
       }
     }
   }
 
+  log.error({ tile: `${coord.z}/${coord.x}/${coord.y}`, attempts: MAX_RETRIES }, 'Failed to fetch tile after retries');
   throw new Error(
     `Failed to fetch tile ${coord.z}/${coord.x}/${coord.y} after ${MAX_RETRIES} attempts: ${lastError?.message}`,
   );

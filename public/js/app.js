@@ -25,6 +25,11 @@ window.App = {
       if ((e.key === 'Delete' || e.key === 'Backspace') && DrawingTools.selectedFeatureId) {
         Data.removeFeature(DrawingTools.selectedFeatureId); DrawingTools.selectedFeatureId = null; MapManager.updateSources();
       }
+      // Ctrl/Cmd shortcuts
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key === 's') { e.preventDefault(); this.saveProject(); return; }
+        if (e.key === 'e') { e.preventDefault(); ExportPipeline.startServerRender(); return; }
+      }
       const tm = { v:'select', p:'polygon', f:'freehand', b:'brush', h:'pan' };
       if (tm[e.key.toLowerCase()]) {
         document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
@@ -109,6 +114,21 @@ window.App = {
   cancelRender() { ExportPipeline.cancelRender(); },
   closeRenderModal() { document.getElementById('renderModal').classList.add('hidden'); },
 };
+
+// ── Global error handlers ────────────────────
+window.addEventListener('error', (e) => {
+  // Suppress known noisy errors (e.g. MapLibre resize, CDN race conditions)
+  const msg = e.message || e.error?.message || '';
+  if (msg.includes('ResizeObserver') || msg.includes('maplibregl')) return;
+  console.error('Unhandled error:', e.error || e.message);
+});
+
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = e.reason?.message || String(e.reason);
+  // Suppress known noisy rejections
+  if (msg.includes('ResizeObserver') || msg.includes('maplibregl') || msg.includes('AbortError')) return;
+  console.error('Unhandled promise rejection:', e.reason);
+});
 
 // Boot the application
 document.addEventListener('DOMContentLoaded', () => App.init());
