@@ -8,6 +8,7 @@ Convert time-series geospatial data (GeoJSON) into high-quality animated map tim
 - **OSM Base Map Tiles** — Automatically fetches and composites OpenStreetMap tiles for the viewport
 - **GeoJSON Polygon Rendering** — Styled semi-transparent polygon overlays with configurable fill/stroke
 - **Smooth Interpolation** — Polygon shapes morph smoothly between timeline frames using vertex resampling and easing
+- **Viewport Culling** — Off-screen features are skipped for faster rendering
 - **Date/Time HUD Overlay** — Bold white text with dark backdrop panel, auto-scaling to resolution
 - **FFmpeg H.264 Encoding** — Outputs web-optimized MP4 (faststart, no audio)
 - **Tile Caching** — Fetched tiles are cached locally to avoid re-downloading on subsequent runs
@@ -144,40 +145,64 @@ Standard GeoJSON `FeatureCollection` with Polygon or MultiPolygon features:
 src/
 ├── index.ts              # CLI entry point
 ├── config.ts             # Input schema types & validation
-├── projection.ts         # Web Mercator lat/lng → pixel projection
-├── tile-fetcher.ts       # Fetch & composite OSM raster tiles
-├── geojson-renderer.ts   # Draw styled GeoJSON polygons on canvas
-├── interpolator.ts       # Polygon vertex interpolation between frames
+├── projection.ts         # Web Mercator ProjectionContext
+├── tile-fetcher.ts       # OSM tile fetching with retry + caching
+├── geojson-renderer.ts   # Polygon drawing with viewport culling
+├── interpolator.ts       # Vertex interpolation & feature matching
 ├── overlay.ts            # Date/time HUD overlay
 ├── renderer.ts           # Master frame renderer (composes all layers)
-├── encoder.ts            # FFmpeg pipe: PNG frames → H.264 MP4
+├── encoder.ts            # FFmpeg pipe: raw pixels → H.264 MP4
 └── utils.ts              # Shared helpers
 ```
 
 ### Rendering Pipeline
 
-1. **Tile Fetch** — Calculate viewport tile range, fetch OSM tiles (with caching), composite onto base canvas
+1. **Tile Fetch** — Calculate viewport tile range, fetch OSM tiles (with retry + disk cache), composite onto base canvas
 2. **GeoJSON Load** — Parse all timeline GeoJSON files, extract polygon features per layer
-3. **Frame Loop** — For each frame:
-   - Copy base map canvas
-   - Match features between Day(T) and Day(T+1) by centroid proximity
-   - Interpolate matched polygon vertex positions with easing
-   - Render styled polygon overlays
+3. **Feature Matching** — Match Day(T) features to Day(T+1) by centroid proximity (Haversine distance)
+4. **Frame Loop** — For each frame:
+   - Restore base map from cached pixels (`putImageData`)
+   - Interpolate matched polygon vertices with easing
+   - Render styled polygon overlays (with viewport culling)
    - Draw date/time HUD overlay
-   - Encode frame as PNG → pipe to FFmpeg
-4. **FFmpeg Encode** — H.264 MP4 output with faststart flag
+   - Pipe raw BGRA pixels to FFmpeg
+5. **FFmpeg Encode** — H.264 MP4 output with faststart flag
 
 ## Requirements
 
-- **Node.js** ≥ 18.12
-- **FFmpeg** (system installed)
-- **Cairo + Pango** (for node-canvas; most Linux distros include these)
+| Dependency | Version | Notes |
+|-----------|---------|-------|
+| **Node.js** | ≥ 18.12 | LTS recommended |
+| **FFmpeg** | ≥ 5.0 | Must be in PATH |
+| **Cairo + Pango** | — | Required by `canvas` npm package |
+
+### Installing System Dependencies
+
+**Ubuntu / Debian:**
+```bash
+sudo apt update
+sudo apt install -y ffmpeg libcairo2-dev libjpeg-dev libpango1.0-dev \
+  libgif-dev librsvg2-dev build-essential
+```
+
+**macOS (Homebrew):**
+```bash
+brew install ffmpeg cairo pango libjpeg giflib librsvg
+```
+
+**Arch Linux:**
+```bash
+sudo pacman -S ffmpeg cairo pango libjpeg-turbo giflib librsvg
+```
 
 ## Performance
 
-- **90 frames (3s @ 30fps)**: ~13 seconds render time on AMD Ryzen 9 5950X
-- Tile caching significantly speeds up subsequent runs
-- Frame rendering is sequential (limited by FFmpeg pipe throughput)
+- **Raw pixel pipe** — No PNG encode/decode overhead between canvas and FFmpeg
+- **ProjectionContext** — Pre-computes center tile math once per frame, eliminating redundant transcendental functions across thousands of vertices
+- **Viewport culling** — Off-screen polygon features are skipped entirely (bounding-box check)
+- **Binary search resampling** — O(log n) segment lookup in vertex interpolation
+- **Tile caching** — Subsequent renders skip network fetches
+- **Pre-computed feature matching** — Centroid matching computed once per transition, reused across all frames
 
 ## License
 

@@ -3,7 +3,7 @@
 // FFmpeg for H.264 MP4 encoding.
 // ──────────────────────────────────────────────
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execSync, ChildProcess } from 'child_process';
 import type { Writable } from 'stream';
 
 export interface EncoderOptions {
@@ -14,6 +14,17 @@ export interface EncoderOptions {
   codec?: string;       // default: libx264
   crf?: number;         // quality: 18=high 23=default 28=low
   pixelFormat?: string; // default: yuv420p
+}
+
+/** Check if FFmpeg is installed and return its version string, or null. */
+export function checkFFmpegAvailable(): string | null {
+  try {
+    const version = execSync('ffmpeg -version', { encoding: 'utf-8', timeout: 5000 });
+    const match = version.match(/ffmpeg version (\S+)/);
+    return match ? match[1] : 'unknown';
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -38,23 +49,31 @@ export function createEncoder(opts: EncoderOptions): {
   // Ensure even dimensions for H.264
   const safeW = width % 2 === 0 ? width : width + 1;
   const safeH = height % 2 === 0 ? height : height + 1;
+  const needsScale = safeW !== width || safeH !== height;
 
   const args = [
-    '-y',                            // overwrite output
-    '-f', 'rawvideo',              // input format: raw pixels (avoids PNG encode/decode)
-    '-pix_fmt', 'bgra',            // BGRA byte order (matches Cairo ARGB32 on little-endian)
-    '-s', `${width}x${height}`,    // raw frame dimensions
-    '-framerate', String(frameRate), // input frame rate
-    '-i', 'pipe:0',                 // read from stdin
-    '-vf', `scale=${safeW}:${safeH}`, // ensure even dimensions for H.264
-    '-c:v', codec,                  // video codec
-    '-crf', String(crf),           // quality level
-    '-preset', 'fast',             // faster encoding (was 'medium')
-    '-pix_fmt', pixelFormat,       // output pixel format (H.264 compatibility)
-    '-movflags', '+faststart',     // web-optimized MP4
-    '-an',                          // no audio stream
-    outputPath,
+    '-y',
+    '-f', 'rawvideo',
+    '-pix_fmt', 'bgra',
+    '-s', `${width}x${height}`,
+    '-framerate', String(frameRate),
+    '-i', 'pipe:0',
   ];
+
+  // Only add scale filter when dimensions actually need adjustment
+  if (needsScale) {
+    args.push('-vf', `scale=${safeW}:${safeH}`);
+  }
+
+  args.push(
+    '-c:v', codec,
+    '-crf', String(crf),
+    '-preset', 'fast',
+    '-pix_fmt', pixelFormat,
+    '-movflags', '+faststart',
+    '-an',
+    outputPath,
+  );
 
   const proc = spawn('ffmpeg', args, {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -64,6 +83,10 @@ export function createEncoder(opts: EncoderOptions): {
   if (proc.stderr) {
     proc.stderr.on('data', (chunk: Buffer) => {
       stderrData += chunk.toString();
+      // Keep buffer bounded to prevent unbounded memory growth
+      if (stderrData.length > 65536) {
+        stderrData = stderrData.slice(-32768);
+      }
     });
   }
 
@@ -72,25 +95,31 @@ export function createEncoder(opts: EncoderOptions): {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`FFmpeg exited with code ${code}\n${stderrData.slice(-2000)}`));
+        reject(
+          new Error(
+            `FFmpeg exited with code ${code}\n` +
+            `Command: ffmpeg ${args.join(' ')}\n` +
+            `Last output:\n${stderrData.slice(-3000)}`,
+          ),
+        );
       }
     });
 
     proc.on('error', (err) => {
-      reject(new Error(`FFmpeg spawn error: ${err.message}`));
+      reject(
+        new Error(
+          `FFmpeg spawn error: ${err.message}\n` +
+          'Make sure FFmpeg is installed and available in your PATH.\n' +
+          'Install: https://ffmpeg.org/download.html',
+        ),
+      );
     });
   });
 
-  return {
-    process: proc,
-    stdin: proc.stdin!,
-    promise,
-  };
+  return { process: proc, stdin: proc.stdin!, promise };
 }
 
-/**
- * Write a raw pixel buffer to the encoder's stdin.
- */
+/** Write a raw pixel buffer to the encoder's stdin. */
 export function writeFrame(stdin: Writable, frameBuffer: Buffer): Promise<void> {
   return new Promise((resolve, reject) => {
     const ok = stdin.write(frameBuffer, (err) => {
@@ -98,15 +127,12 @@ export function writeFrame(stdin: Writable, frameBuffer: Buffer): Promise<void> 
       else resolve();
     });
     if (!ok) {
-      // Backpressure: wait for drain
       stdin.once('drain', resolve);
     }
   });
 }
 
-/**
- * Close the encoder's stdin to signal end of frames.
- */
+/** Close the encoder's stdin to signal end of frames. */
 export function closeEncoder(stdin: Writable): void {
   stdin.end();
 }

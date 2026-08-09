@@ -4,14 +4,18 @@
 // ──────────────────────────────────────────────
 
 import { createCanvas, Image } from 'canvas';
-import { getTileRange } from './projection.js';
-import { writeFileSync, existsSync, mkdirSync } from 'fs';
+import { ProjectionContext, TILE_SIZE } from './projection.js';
+import { readFile, writeFile, mkdir } from 'fs/promises';
+import { existsSync } from 'fs';
 import { join } from 'path';
 
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const TILE_SIZE = 256;
 const USER_AGENT = 'MapToVid/1.0 (timelapse-renderer)';
 const CACHE_DIR = join(process.cwd(), '.tile-cache');
+const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 500;
+const BATCH_SIZE = 2; // OSM policy: max 2 concurrent connections
+const BATCH_DELAY_MS = 200;
 
 interface TileCoord {
   x: number;
@@ -19,7 +23,6 @@ interface TileCoord {
   z: number;
 }
 
-/** Build the URL for a single map tile */
 function tileUrl(coord: TileCoord): string {
   return TILE_URL
     .replace('{z}', String(coord.z))
@@ -27,58 +30,74 @@ function tileUrl(coord: TileCoord): string {
     .replace('{y}', String(coord.y));
 }
 
-/** Cache key for a tile */
-function tileCacheKey(coord: TileCoord): string {
-  return `${coord.z}_${coord.x}_${coord.y}.png`;
+function tileCachePath(coord: TileCoord): string {
+  return join(CACHE_DIR, `${coord.z}_${coord.x}_${coord.y}.png`);
 }
 
-/** Download a single tile image as a Buffer */
+async function ensureCacheDir(): Promise<void> {
+  if (!existsSync(CACHE_DIR)) {
+    await mkdir(CACHE_DIR, { recursive: true });
+  }
+}
+
+/** Fetch a single tile with retry logic and async I/O. */
 async function fetchTile(coord: TileCoord): Promise<Buffer> {
-  // Check cache first
-  if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true });
-  const cachePath = join(CACHE_DIR, tileCacheKey(coord));
-  if (existsSync(cachePath)) {
-    const { readFileSync } = await import('fs');
-    return readFileSync(cachePath);
+  const cachePath = tileCachePath(coord);
+
+  // Check cache first (async read — no event loop blocking)
+  try {
+    return await readFile(cachePath);
+  } catch {
+    // Cache miss — fetch from network
   }
 
   const url = tileUrl(coord);
-  const response = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
-  });
+  let lastError: Error | null = null;
 
-  if (!response.ok) {
-    throw new Error(`Failed to fetch tile ${coord.z}/${coord.x}/${coord.y}: ${response.status}`);
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT },
+      });
+
+      if (response.status === 429 || response.status >= 500) {
+        // Rate limited or server error — retry with backoff
+        await sleep(RETRY_DELAY_MS * Math.pow(2, attempt));
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} for ${url}`);
+      }
+
+      const buffer = Buffer.from(await response.arrayBuffer());
+      await writeFile(cachePath, buffer); // async cache write
+      return buffer;
+    } catch (err) {
+      lastError = err as Error;
+      if (attempt < MAX_RETRIES - 1) {
+        await sleep(RETRY_DELAY_MS * Math.pow(2, attempt));
+      }
+    }
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer());
-
-  // Cache to disk
-  writeFileSync(cachePath, buffer);
-  return buffer;
+  throw new Error(
+    `Failed to fetch tile ${coord.z}/${coord.x}/${coord.y} after ${MAX_RETRIES} attempts: ${lastError?.message}`,
+  );
 }
 
-/** Load a Buffer into a node-canvas Image */
 function bufferToImage(buf: Buffer): Image {
   const img = new Image();
   img.src = buf;
   return img;
 }
 
-/** Add a small delay to be polite to tile servers */
-function delay(ms: number): Promise<void> {
+function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
  * Render the base map onto a canvas by fetching and compositing tiles.
- *
- * @param centerLat   Center latitude of the viewport
- * @param centerLng   Center longitude of the viewport
- * @param zoom        Map zoom level
- * @param canvasW     Canvas width in pixels
- * @param canvasH     Canvas height in pixels
- * @returns           The canvas with the base map rendered
  */
 export async function renderBaseMap(
   centerLat: number,
@@ -87,7 +106,10 @@ export async function renderBaseMap(
   canvasW: number,
   canvasH: number,
 ): Promise<ReturnType<typeof createCanvas>> {
-  const { startX, startY, endX, endY } = getTileRange(centerLat, centerLng, zoom, canvasW, canvasH);
+  await ensureCacheDir();
+
+  const proj = new ProjectionContext(centerLat, centerLng, zoom, canvasW, canvasH);
+  const { startX, startY, endX, endY } = proj.getTileRange();
 
   const canvas = createCanvas(canvasW, canvasH);
   const ctx = canvas.getContext('2d');
@@ -95,11 +117,6 @@ export async function renderBaseMap(
   // Fill background with a neutral base color
   ctx.fillStyle = '#E8E4DE';
   ctx.fillRect(0, 0, canvasW, canvasH);
-
-  // Calculate the center tile for positioning
-  const { lngToTileX, latToTileY } = await import('./projection.js');
-  const centerTileX = lngToTileX(centerLng, zoom);
-  const centerTileY = latToTileY(centerLat, zoom);
 
   // Collect all tile coordinates
   const tiles: TileCoord[] = [];
@@ -109,10 +126,8 @@ export async function renderBaseMap(
     }
   }
 
-  // Fetch tiles with rate limiting (max 6 concurrent)
-  const BATCH_SIZE = 6;
+  // Fetch tiles in small batches with rate limiting
   const tileImages: Array<{ coord: TileCoord; img: Image }> = [];
-
   for (let i = 0; i < tiles.length; i += BATCH_SIZE) {
     const batch = tiles.slice(i, i + BATCH_SIZE);
     const buffers = await Promise.all(batch.map(fetchTile));
@@ -121,16 +136,15 @@ export async function renderBaseMap(
       tileImages.push({ coord: batch[j], img: bufferToImage(buffers[j]) });
     }
 
-    // Rate limit: pause between batches (be polite to OSM servers)
     if (i + BATCH_SIZE < tiles.length) {
-      await delay(100);
+      await sleep(BATCH_DELAY_MS);
     }
   }
 
   // Composite tiles onto canvas
   for (const { coord, img } of tileImages) {
-    const px = (coord.x - centerTileX) * TILE_SIZE + canvasW / 2;
-    const py = (coord.y - centerTileY) * TILE_SIZE + canvasH / 2;
+    const px = (coord.x - proj.centerTileX) * TILE_SIZE + proj.halfCanvasW;
+    const py = (coord.y - proj.centerTileY) * TILE_SIZE + proj.halfCanvasH;
     ctx.drawImage(img, px, py, TILE_SIZE, TILE_SIZE);
   }
 
@@ -139,7 +153,6 @@ export async function renderBaseMap(
 
 /**
  * Create a simple fallback map when tiles can't be fetched.
- * Renders a neutral grey background with grid lines.
  */
 export function createFallbackMap(
   centerLat: number,
@@ -151,11 +164,9 @@ export function createFallbackMap(
   const canvas = createCanvas(canvasW, canvasH);
   const ctx = canvas.getContext('2d');
 
-  // Neutral background
   ctx.fillStyle = '#D4D0CA';
   ctx.fillRect(0, 0, canvasW, canvasH);
 
-  // Subtle grid
   ctx.strokeStyle = '#C8C4BE';
   ctx.lineWidth = 0.5;
   const gridSize = 50;
@@ -172,7 +183,6 @@ export function createFallbackMap(
     ctx.stroke();
   }
 
-  // Center crosshair
   ctx.strokeStyle = '#AAA8A2';
   ctx.lineWidth = 1;
   ctx.beginPath();

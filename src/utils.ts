@@ -27,10 +27,15 @@ export function readJsonFile(filePath: string): any {
 
 /**
  * Parse a GeoJSON file and return the parsed object.
- * Supports reading from a file path.
+ * Supports reading from a file path with basic validation.
  */
 export function loadGeoJson(filePath: string): any {
-  return readJsonFile(filePath);
+  const data = readJsonFile(filePath);
+  // Basic validation
+  if (!data || (data.type !== 'FeatureCollection' && data.type !== 'Feature')) {
+    throw new Error(`Invalid GeoJSON in ${filePath}: expected FeatureCollection or Feature, got "${data?.type ?? 'null'}"`);
+  }
+  return data;
 }
 
 /**

@@ -16,7 +16,8 @@ import {
   type InterpolatedFeature,
 } from './interpolator.js';
 import { interpolateOverlayText, loadGeoJson } from './utils.js';
-import { createEncoder, writeFrame, closeEncoder } from './encoder.js';
+import { createEncoder, writeFrame, closeEncoder, checkFFmpegAvailable } from './encoder.js';
+import { ProjectionContext } from './projection.js';
 import type { ProjectConfig } from './config.js';
 import { parseResolution, totalFrames } from './config.js';
 
@@ -24,7 +25,9 @@ import { parseResolution, totalFrames } from './config.js';
  * Main render pipeline:
  * 1. Fetch & render base map tiles (once)
  * 2. Pre-compute feature matching per transition
- * 3. For each frame: interpolate GeoJSON → render → pipe raw pixels to FFmpeg
+ * 3. Check FFmpeg availability
+ * 4. Create projection context
+ * 5. For each frame: interpolate GeoJSON → render → pipe raw pixels to FFmpeg
  */
 export async function renderVideo(
   config: ProjectConfig,
@@ -98,17 +101,37 @@ export async function renderVideo(
     matchedPairsPerTransition.push(layerPairs);
   }
 
-  // ── Step 4: Initialize FFmpeg encoder ──
+  // ── Step 4: Check FFmpeg availability ──
+  const ffmpegVersion = checkFFmpegAvailable();
+  if (!ffmpegVersion) {
+    throw new Error(
+      'FFmpeg is not installed or not in your PATH.\n' +
+      'Install: https://ffmpeg.org/download.html',
+    );
+  }
+  console.log(`   FFmpeg ${ffmpegVersion} detected`);
+
+  // ── Step 5: Initialize FFmpeg encoder ──
   console.log('🎥 Starting video encoder...');
   const encoder = createEncoder({ width, height, frameRate: config.frame_rate, outputPath });
 
-  // ── Step 5: Render each frame ──
+  // ── Step 6: Create projection context (constant across all frames) ──
+  const proj = new ProjectionContext(
+    config.map_center[0], config.map_center[1],
+    config.zoom_level, width, height,
+  );
+
+  // ── Step 7: Render each frame ──
   console.log('🖼️  Rendering frames...\n');
   const startTime = Date.now();
 
   // Reuse a single canvas across all frames to avoid allocation/GC overhead
   const frameCanvas = createCanvas(width, height);
   const ctx = frameCanvas.getContext('2d');
+
+  // Pre-extract base map as raw pixels for fast frame restore
+  const baseMapCtx = baseMapCanvas.getContext('2d');
+  const baseMapPixels = baseMapCtx.getImageData(0, 0, width, height);
 
   for (let frameIdx = 0; frameIdx < totalFrameCount; frameIdx++) {
     const transitionIdx = Math.min(
@@ -121,8 +144,8 @@ export async function renderVideo(
     const timelineA = config.timeline[transitionIdx];
     const timelineB = config.timeline[transitionIdx + 1];
 
-    // Copy base map onto the reused canvas
-    ctx.drawImage(baseMapCanvas, 0, 0);
+    // Fast base map restore via raw pixel copy
+    ctx.putImageData(baseMapPixels, 0, 0);
 
     // Interpolate & draw GeoJSON for each layer (using pre-computed matches)
     for (const layer of config.layers) {
@@ -139,8 +162,7 @@ export async function renderVideo(
         }
       }
 
-      renderGeoJsonLayer(ctx, interpolatedFeatures, layerStyleMap,
-        config.map_center[0], config.map_center[1], config.zoom_level, width, height);
+      renderGeoJsonLayer(ctx, interpolatedFeatures, layerStyleMap, proj);
     }
 
     // Draw date/time overlay
@@ -171,7 +193,7 @@ export async function renderVideo(
     }
   }
 
-  // ── Step 6: Finalize encoding ──
+  // ── Step 8: Finalize encoding ──
   console.log('\n🔒 Finalizing video encoding...');
   closeEncoder(encoder.stdin);
   await encoder.promise;

@@ -10,7 +10,6 @@
     "demo": "tsx src/index.ts sample/config.json"
   },
   "dependencies": {
-    "@turf/turf": "^7.2.0",
     "canvas": "^3.1.0",
     "express": "^5.2.1"
   },

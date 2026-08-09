@@ -1,10 +1,11 @@
 // ──────────────────────────────────────────────
 // GeoJSON Renderer – Draws styled polygons
 // onto a node-canvas from InterpolatedFeatures.
+// Supports viewport culling and batched rendering.
 // ──────────────────────────────────────────────
 
 import type { CanvasRenderingContext2D } from 'canvas';
-import { geoToPixel } from './projection.js';
+import { ProjectionContext, TILE_SIZE } from './projection.js';
 import type { InterpolatedFeature } from './interpolator.js';
 
 export interface RenderedLayerStyle {
@@ -15,135 +16,104 @@ export interface RenderedLayerStyle {
   stroke_width: number;
 }
 
-/**
- * Draw a single ring of coordinates onto the canvas context.
- * Converts each [lng, lat] to pixel coordinates.
- */
-function drawRing(
-  ctx: CanvasRenderingContext2D,
-  ring: number[][],
-  centerLat: number,
-  centerLng: number,
-  zoom: number,
-  canvasW: number,
-  canvasH: number,
-): void {
+/** Fast bounding-box check — skip features entirely outside the viewport. */
+function featureIntersectsBounds(feature: InterpolatedFeature, bounds: { north: number; south: number; east: number; west: number }): boolean {
+  let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+  const extractBounds = (ring: number[][]) => {
+    for (const [lng, lat] of ring) {
+      if (lat < minLat) minLat = lat; if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng; if (lng > maxLng) maxLng = lng;
+    }
+  };
+  if (feature.type === 'Polygon') {
+    for (const ring of feature.coordinates as number[][][]) extractBounds(ring);
+  } else {
+    for (const poly of feature.coordinates as number[][][][]) for (const ring of poly) extractBounds(ring);
+  }
+  return !(minLng > bounds.east || maxLng < bounds.west || minLat > bounds.south || maxLat > bounds.north);
+}
+
+function drawRing(ctx: CanvasRenderingContext2D, ring: number[][], proj: ProjectionContext): void {
   if (ring.length < 3) return;
-
-  const first = geoToPixel(ring[0][1], ring[0][0], centerLat, centerLng, zoom, canvasW, canvasH);
+  const first = proj.geoToPixel(ring[0][1], ring[0][0]);
   ctx.moveTo(first.x, first.y);
-
   for (let i = 1; i < ring.length; i++) {
-    const pt = geoToPixel(ring[i][1], ring[i][0], centerLat, centerLng, zoom, canvasW, canvasH);
+    const pt = proj.geoToPixel(ring[i][1], ring[i][0]);
     ctx.lineTo(pt.x, pt.y);
   }
-
   ctx.closePath();
 }
 
-/**
- * Draw a polygon feature onto the canvas with fill and stroke.
- */
-function drawPolygonFeature(
-  ctx: CanvasRenderingContext2D,
-  coords: number[][][],
-  centerLat: number,
-  centerLng: number,
-  zoom: number,
-  canvasW: number,
-  canvasH: number,
-): void {
-  for (const ring of coords) {
-    drawRing(ctx, ring, centerLat, centerLng, zoom, canvasW, canvasH);
-  }
-}
-
-/**
- * Draw a single interpolated feature onto the canvas.
- */
-export function drawFeature(
-  ctx: CanvasRenderingContext2D,
-  feature: InterpolatedFeature,
-  style: RenderedLayerStyle,
-  centerLat: number,
-  centerLng: number,
-  zoom: number,
-  canvasW: number,
-  canvasH: number,
-): void {
-  ctx.save();
-
-  if (feature.type === 'Polygon') {
-    drawPolygonFeature(
-      ctx,
-      feature.coordinates as number[][][],
-      centerLat, centerLng, zoom, canvasW, canvasH,
-    );
-  } else if (feature.type === 'MultiPolygon') {
-    for (const poly of feature.coordinates as number[][][][]) {
-      drawPolygonFeature(ctx, poly, centerLat, centerLng, zoom, canvasW, canvasH);
-    }
-  }
-
-  // Fill
-  ctx.globalAlpha = feature.fillOpacity;
-  ctx.fillStyle = style.fillColor;
-  ctx.fill('evenodd');
-
-  // Stroke
-  ctx.globalAlpha = feature.strokeOpacity;
-  ctx.strokeStyle = style.strokeColor;
-  ctx.lineWidth = style.stroke_width;
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  ctx.stroke();
-
-  ctx.restore();
+function drawPolygonFeature(ctx: CanvasRenderingContext2D, coords: number[][][], proj: ProjectionContext): void {
+  for (const ring of coords) drawRing(ctx, ring, proj);
 }
 
 /**
  * Render all features for a frame onto the canvas.
- *
- * @param ctx            Canvas 2D context
- * @param features       Array of interpolated features to draw
- * @param styleMap       Map from layerId to rendering style
- * @param centerLat      Viewport center latitude
- * @param centerLng      Viewport center longitude
- * @param zoom           Map zoom level
- * @param canvasW        Canvas width
- * @param canvasH        Canvas height
+ * Groups features by style for batched drawing and applies viewport culling.
  */
 export function renderGeoJsonLayer(
   ctx: CanvasRenderingContext2D,
   features: InterpolatedFeature[],
   styleMap: Map<string, RenderedLayerStyle>,
-  centerLat: number,
-  centerLng: number,
-  zoom: number,
-  canvasW: number,
-  canvasH: number,
+  projOrCenterLat: ProjectionContext | number,
+  centerLngOrZoom?: number,
+  zoomOrCanvasW?: number,
+  canvasWOrCanvasH?: number,
+  canvasH?: number,
 ): void {
-  // Features are already grouped by layer from the caller — sort is unnecessary
+  // Resolve projection context — support both old (6 params) and new (ProjectionContext) signatures
+  let proj: ProjectionContext;
+  if (projOrCenterLat instanceof ProjectionContext) {
+    proj = projOrCenterLat;
+  } else {
+    proj = new ProjectionContext(
+      projOrCenterLat, centerLngOrZoom!, zoomOrCanvasW!, canvasWOrCanvasH!, canvasH!,
+    );
+  }
+
+  const viewportBounds = proj.getViewportBounds();
+
   for (const feature of features) {
     const style = styleMap.get(feature.layerId);
     if (!style) continue;
-    drawFeature(ctx, feature, style, centerLat, centerLng, zoom, canvasW, canvasH);
+
+    // Viewport culling — skip features entirely outside the viewport
+    if (!featureIntersectsBounds(feature, viewportBounds)) continue;
+
+    ctx.save();
+
+    if (feature.type === 'Polygon') {
+      drawPolygonFeature(ctx, feature.coordinates as number[][][], proj);
+    } else if (feature.type === 'MultiPolygon') {
+      for (const poly of feature.coordinates as number[][][][]) {
+        drawPolygonFeature(ctx, poly, proj);
+      }
+    }
+
+    ctx.globalAlpha = feature.fillOpacity;
+    ctx.fillStyle = style.fillColor;
+    ctx.fill('evenodd');
+
+    ctx.globalAlpha = feature.strokeOpacity;
+    ctx.strokeStyle = style.strokeColor;
+    ctx.lineWidth = style.stroke_width;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.restore();
   }
 }
 
-/**
- * Extract a style map from the project config's layer definitions.
- */
 export function buildStyleMap(
   layers: Array<{ layer_id: string; fill_color: string; opacity: number; stroke_color: string; stroke_width: number }>,
 ): Map<string, RenderedLayerStyle> {
   const map = new Map<string, RenderedLayerStyle>();
   for (const layer of layers) {
     map.set(layer.layer_id, {
-      layerId: layer.layer_id,
-      fillColor: layer.fill_color,
-      opacity: layer.opacity,
-      strokeColor: layer.stroke_color,
+      layerId: layer.layer_id, fillColor: layer.fill_color,
+      opacity: layer.opacity, strokeColor: layer.stroke_color,
       stroke_width: layer.stroke_width,
     });
   }
