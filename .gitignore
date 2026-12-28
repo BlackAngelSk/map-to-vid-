@@ -7,3 +7,4 @@ projects/
 .env
 .DS_Store
 *.log
+graphify-out/
